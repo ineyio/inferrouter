@@ -98,7 +98,7 @@ func TestChatCompletionHappyPath(t *testing.T) {
 		_, _ = w.Write([]byte(`{
 			"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}],
 			"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15},
-			"modelVersion":"gemini-2.0-flash"
+			"modelVersion":"gemini-2.0-flash-001"
 		}`))
 	}))
 	defer srv.Close()
@@ -129,8 +129,10 @@ func TestChatCompletionHappyPath(t *testing.T) {
 	if resp.FinishReason != "stop" {
 		t.Errorf("finishReason = %q (should be lowercased)", resp.FinishReason)
 	}
-	if resp.Model != "gemini-2.0-flash" {
-		t.Errorf("model = %q", resp.Model)
+	// The model the response names, not the one requested: the two differ
+	// here so that an echo of the request cannot pass.
+	if resp.Model != "gemini-2.0-flash-001" {
+		t.Errorf("model = %q, want the response's modelVersion", resp.Model)
 	}
 	if resp.Usage.PromptTokens != 10 || resp.Usage.CompletionTokens != 5 || resp.Usage.TotalTokens != 15 {
 		t.Errorf("usage = %+v", resp.Usage)
@@ -207,8 +209,8 @@ func TestChatCompletionStreamHappyPath(t *testing.T) {
 			t.Errorf("url = %q", r.URL.String())
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hel\"}]},\"finishReason\":\"\"}],\"usageMetadata\":{}}\n\n"))
-		_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"lo\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":3,\"totalTokenCount\":5}}\n\n"))
+		_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hel\"}]},\"finishReason\":\"\"}],\"usageMetadata\":{},\"modelVersion\":\"gemini-2.0-flash-001\"}\n\n"))
+		_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"lo\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":3,\"totalTokenCount\":5},\"modelVersion\":\"gemini-2.0-flash-001\"}\n\n"))
 	}))
 	defer srv.Close()
 
@@ -241,8 +243,10 @@ func TestChatCompletionStreamHappyPath(t *testing.T) {
 	if chunks[0].Choices[0].Delta.Content != "hel" {
 		t.Errorf("chunk0 content = %q", chunks[0].Choices[0].Delta.Content)
 	}
-	if chunks[0].Model != "gemini-2.0-flash" {
-		t.Errorf("chunk0 model = %q (should mirror request model)", chunks[0].Model)
+	for i, c := range chunks {
+		if c.Model != "gemini-2.0-flash-001" {
+			t.Errorf("chunk%d model = %q, want the chunk's modelVersion, not the request model", i, c.Model)
+		}
 	}
 	if chunks[1].Choices[0].FinishReason != "stop" {
 		t.Errorf("chunk1 finish = %q (want lowercased)", chunks[1].Choices[0].FinishReason)
@@ -584,4 +588,54 @@ func TestBuildRequestLeadingSystemCarriesParts(t *testing.T) {
 	assert.Equal(t, "рамка", req.SystemInstruction.Parts[0].Text)
 	require.NotNil(t, req.SystemInstruction.Parts[1].InlineData)
 	assert.Equal(t, "image/png", req.SystemInstruction.Parts[1].InlineData.MIMEType)
+}
+
+// A response that does not name its model must not be credited to the one we
+// asked for: an empty Model says "unknown", an echo would say "confirmed".
+func TestChatCompletionModelEmptyWhenResponseOmitsIt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}],
+			"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}
+		}`))
+	}))
+	defer srv.Close()
+
+	resp, err := New(WithBaseURL(srv.URL)).ChatCompletion(context.Background(), ir.ProviderRequest{
+		Auth:     ir.Auth{APIKey: "k"},
+		Model:    "gemini-2.0-flash",
+		Messages: []ir.Message{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletion: %v", err)
+	}
+	if resp.Model != "" {
+		t.Errorf("model = %q, want empty: the response named none", resp.Model)
+	}
+}
+
+func TestChatCompletionStreamModelEmptyWhenChunkOmitsIt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}\n\n"))
+	}))
+	defer srv.Close()
+
+	stream, err := New(WithBaseURL(srv.URL)).ChatCompletionStream(context.Background(), ir.ProviderRequest{
+		Auth:     ir.Auth{APIKey: "k"},
+		Model:    "gemini-2.0-flash",
+		Messages: []ir.Message{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	defer stream.Close()
+
+	c, err := stream.Next()
+	if err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	if c.Model != "" {
+		t.Errorf("chunk model = %q, want empty: the chunk named none", c.Model)
+	}
 }

@@ -215,11 +215,15 @@ func (p *Provider) ChatCompletion(ctx context.Context, req inferrouter.ProviderR
 
 	content, thought := splitParts(resp.Candidates[0].Content.Parts)
 
+	// Model is the one Google says answered, not the one we asked for: an echo
+	// of the request is indistinguishable from a confirmation, and callers log
+	// this field to catch a gateway serving something else. Empty when the
+	// response does not name one — never filled in from the request.
 	return inferrouter.ProviderResponse{
 		ID:               "",
 		Content:          content,
 		FinishReason:     strings.ToLower(resp.Candidates[0].FinishReason),
-		Model:            req.Model,
+		Model:            resp.ModelVersion,
 		Usage:            p.buildUsage(resp.UsageMetadata, req),
 		ReasoningApplied: body.GenerationConfig != nil && body.GenerationConfig.ThinkingConfig != nil,
 		ReasoningSummary: thought,
@@ -305,7 +309,6 @@ func (p *Provider) ChatCompletionStream(ctx context.Context, req inferrouter.Pro
 	return &geminiStream{
 		reader: bufio.NewReader(httpResp.Body),
 		body:   httpResp.Body,
-		model:  req.Model,
 		req:    req,
 		prov:   p,
 	}, nil
@@ -574,7 +577,6 @@ func bodyRetryDelay(body []byte) time.Duration {
 type geminiStream struct {
 	reader    *bufio.Reader
 	body      io.ReadCloser
-	model     string
 	req       inferrouter.ProviderRequest
 	prov      *Provider
 	parseErrs int // consecutive parse errors
@@ -604,8 +606,10 @@ func (s *geminiStream) Next() (inferrouter.StreamChunk, error) {
 		}
 		s.parseErrs = 0
 
+		// Each SSE chunk carries modelVersion; as on the unary path, an empty
+		// one stays empty rather than echoing the request.
 		chunk := inferrouter.StreamChunk{
-			Model: s.model,
+			Model: resp.ModelVersion,
 		}
 
 		if len(resp.Candidates) > 0 && len(resp.Candidates[0].Content.Parts) > 0 {
